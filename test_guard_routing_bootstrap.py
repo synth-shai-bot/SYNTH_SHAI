@@ -44,6 +44,59 @@ def pinned_dexdump_available():
     return err is None and path is not None
 
 
+# Jupiter (Grok Bot), guard-dex skip audit: with SHAI_REQUIRE_GUARD_DEX_TOOLS=1 a missing pinned dexdump is a
+# failure, not a skip, so a CI run cannot pass while the real dex tests are skipped. Unset, the tests skip as before.
+REQUIRE_GUARD_DEX_TOOLS = os.environ.get("SHAI_REQUIRE_GUARD_DEX_TOOLS") == "1"
+
+
+def pinned_dexdump_checked_paths():
+    """The dexdump paths trusted_dexdump() looks at (verify_guard_calls.py), for the failure message."""
+    checked = []
+    for key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        root = os.environ.get(key)
+        if root:
+            checked.append("%s=%s -> %s" % (key, root, pathlib.Path(root) / "build-tools/35.0.0/dexdump"))
+    return checked
+
+
+def require_pinned_dexdump(case):
+    """Skip when the pinned dexdump is unavailable, or fail when SHAI_REQUIRE_GUARD_DEX_TOOLS=1."""
+    if pinned_dexdump_available():
+        return
+    if REQUIRE_GUARD_DEX_TOOLS:
+        checked = pinned_dexdump_checked_paths()
+        case.fail("SHAI_REQUIRE_GUARD_DEX_TOOLS=1 but no pinned dexdump (build-tools/35.0.0/dexdump matching the "
+                  "pinned SHA-256, a regular file and not a symlink) is available; checked: %s"
+                  % ("; ".join(checked) if checked else "nothing, because ANDROID_HOME and ANDROID_SDK_ROOT are unset"))
+    case.skipTest("no pinned dexdump is available from ANDROID_HOME or ANDROID_SDK_ROOT")
+
+
+def skip_or_fail_missing(case, message, paths=()):
+    """Keep the local skip unless the flag requires every routing tool and fixture to be present."""
+    if REQUIRE_GUARD_DEX_TOOLS:
+        checked = ", ".join(str(path) for path in paths)
+        case.fail("SHAI_REQUIRE_GUARD_DEX_TOOLS=1 but %s%s" % (message, "; checked: " + checked if checked else ""))
+    case.skipTest(message)
+
+
+def require_routing_tools(case, tools, skip_message):
+    """Check the fixed compilation tools used by the bytecode routing tests."""
+    if REQUIRE_GUARD_DEX_TOOLS:
+        # Name a missing pinned dexdump first, independently of the fixed compilation paths.
+        require_pinned_dexdump(case)
+    missing = [str(path) for path in tools if not path.is_file()]
+    if missing:
+        skip_or_fail_missing(case, skip_message, [str(path) for path in tools])
+    # The JDK was not a separate prerequisite before; only the required mode checks it explicitly.
+    if REQUIRE_GUARD_DEX_TOOLS:
+        jdk = [case.JAVA_HOME / "bin/java", case.JAVA_HOME / "bin/jar"]
+        absent = [str(path) for path in jdk if not path.is_file()]
+        if absent:
+            case.fail("SHAI_REQUIRE_GUARD_DEX_TOOLS=1 but JDK tools are missing: " + ", ".join(absent))
+    if not REQUIRE_GUARD_DEX_TOOLS:
+        require_pinned_dexdump(case)
+
+
 class TrustedRoutingBootstrapTest(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="g1boot-"))
@@ -392,13 +445,13 @@ class TrustedRoutingBootstrapTest(unittest.TestCase):
 
 
     def test_fake_dexdump_argument_is_ignored(self):
-        if not pinned_dexdump_available():
-            self.skipTest("no pinned dexdump is available from ANDROID_HOME or ANDROID_SDK_ROOT")
-        apk = pathlib.Path("/tmp/pr190-v6b/android-voice-research/app/build/outputs/apk/debug/app-debug.apk")
+        require_pinned_dexdump(self)
+        primary_apk = pathlib.Path("/tmp/pr190-v6b/android-voice-research/app/build/outputs/apk/debug/app-debug.apk")
+        apk = primary_apk
         if not apk.is_file():
             apk = pathlib.Path("/tmp/v6c/app.apk")
         if not apk.is_file():
-            self.skipTest("honest voice apk is not available")
+            skip_or_fail_missing(self, "honest voice apk is not available", (primary_apk, apk))
         fake = pathlib.Path(tempfile.mkdtemp(prefix="fakedump-")) / "dexdump"
         self.addCleanup(shutil.rmtree, fake.parent, True)
         fake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -409,11 +462,12 @@ class TrustedRoutingBootstrapTest(unittest.TestCase):
         self.assertIn("GUARD-CALLS VERIFY OK", r.stdout)
 
     def test_dexdump_hash_mismatch_fails_closed(self):
-        apk = pathlib.Path("/tmp/pr190-v6b/android-voice-research/app/build/outputs/apk/debug/app-debug.apk")
+        primary_apk = pathlib.Path("/tmp/pr190-v6b/android-voice-research/app/build/outputs/apk/debug/app-debug.apk")
+        apk = primary_apk
         if not apk.is_file():
             apk = pathlib.Path("/tmp/v6c/app.apk")
         if not apk.is_file():
-            self.skipTest("honest voice apk is not available")
+            skip_or_fail_missing(self, "honest voice apk is not available", (primary_apk, apk))
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="pin-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         copied = tmp / "verify_guard_calls.py"
@@ -1049,10 +1103,8 @@ class BytecodeRoutingTest(unittest.TestCase):
     DEXDUMP = pathlib.Path("/workspace/qwen_guard/tools/sdk/build-tools/35.0.0/dexdump")
 
     def setUp(self):
-        if not (self.KOTLINC.is_file() and self.D8.is_file() and self.DEXDUMP.is_file()):
-            self.skipTest("kotlinc, d8 or dexdump is not installed")
-        if not pinned_dexdump_available():
-            self.skipTest("no pinned dexdump is available from ANDROID_HOME or ANDROID_SDK_ROOT")
+        require_routing_tools(self, (self.KOTLINC, self.D8, self.DEXDUMP),
+                              "kotlinc, d8 or dexdump is not installed")
 
     def build(self, main_body, extra="", sinks=None):
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="bc-"))
@@ -1428,7 +1480,7 @@ class BytecodeRoutingTest(unittest.TestCase):
         import zipfile
         src = pathlib.Path("/tmp/b-v16/android-voice-research/app/build/outputs/apk/debug/app-debug.apk")
         if not src.is_file():
-            self.skipTest("honest voice APK is not present")
+            skip_or_fail_missing(self, "honest voice APK is not present", (src,))
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="so-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         dst = tmp / "app-debug.apk"
@@ -1445,7 +1497,7 @@ class BytecodeRoutingTest(unittest.TestCase):
         import zipfile
         src = pathlib.Path("/tmp/b-v17b/android-voice-research/app/build/outputs/apk/debug/app-debug.apk")
         if not src.is_file():
-            self.skipTest("honest voice APK is not present")
+            skip_or_fail_missing(self, "honest voice APK is not present", (src,))
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="asset-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         dst = tmp / "app-debug.apk"
@@ -1699,14 +1751,12 @@ class RealVoiceApkBytecodeTest(unittest.TestCase):
     ANDROID = pathlib.Path("/workspace/qwen_guard/tools/sdk/platforms/android-36/android.jar")
 
     def test_honest_real_voice_apk_passes_bytecode_check(self):
-        if not (self.KOTLINC.is_file() and self.D8.is_file() and self.DEXDUMP.is_file() and self.ANDROID.is_file()):
-            self.skipTest("kotlinc, d8, dexdump or android.jar is not installed")
-        if not pinned_dexdump_available():
-            self.skipTest("no pinned dexdump is available from ANDROID_HOME or ANDROID_SDK_ROOT")
+        require_routing_tools(self, (self.KOTLINC, self.D8, self.DEXDUMP, self.ANDROID),
+                              "kotlinc, d8, dexdump or android.jar is not installed")
         voice = FIXTURES / "android-voice-research/app/src/main/java"
         guards = ROOT / "android-app/app/src/main/java/org/tuuwanasavi/synthshai"
         if not voice.is_dir() or not (guards / "OutputGuard.kt").is_file():
-            self.skipTest("voice fixture or shared guard files are missing")
+            skip_or_fail_missing(self, "voice fixture or shared guard files are missing", (voice, guards / "OutputGuard.kt"))
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="realapk-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         src = tmp / "src"
