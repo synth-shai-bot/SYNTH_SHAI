@@ -692,6 +692,43 @@ class BaselineDirtyTreePins(unittest.TestCase):
         (self.pr / rel).write_text("untracked input\n", encoding="utf-8")
         self.assert_dirty_rejected("?? " + rel + "\n")
 
+    def test_failed_ignored_files_status_fails(self):
+        # If the second git status call (git status --ignored) fails, the ignored-file check
+        # must not treat android-voice-research as free of ignored files.
+        no_ignored = "cannot read ignored files under android-voice-research"
+        real_git = baseline._git
+        seen = []
+
+        def git_with_failing_ignored_status(repo, *args):
+            result = real_git(repo, *args)
+            if args[:2] == ("status", "--porcelain"):
+                seen.append(args)
+                if "--ignored" in args:
+                    return subprocess.CompletedProcess(result.args, 128, b"", b"fatal: simulated failure")
+            return result
+
+        with mock.patch.object(baseline, "_git", side_effect=git_with_failing_ignored_status):
+            self.assertEqual(baseline.problems(self.pr, self.trusted), [no_ignored])
+        # The plain status call succeeded first, so the failure came from the --ignored call.
+        self.assertEqual(seen[0], ("status", "--porcelain"))
+        self.assertIn("--ignored", seen[1])
+
+        real_run = subprocess.run
+
+        def run_with_failing_ignored_status(cmd, *args, **kwargs):
+            result = real_run(cmd, *args, **kwargs)
+            if isinstance(cmd, list) and cmd[:2] == ["git", "-C"] and "--ignored" in cmd:
+                return subprocess.CompletedProcess(cmd, 128, b"", b"fatal: simulated failure")
+            return result
+
+        output = io.StringIO()
+        with mock.patch.object(baseline.subprocess, "run", side_effect=run_with_failing_ignored_status):
+            with contextlib.redirect_stdout(output):
+                code = baseline.main(["--pr", str(self.pr), "--trusted", str(self.trusted)])
+        self.assertEqual((code, output.getvalue()), (1, "GUARD-BASELINE VERIFY FAIL: " + no_ignored + "\n"))
+        # Without the simulated failure the same tree still passes.
+        self.assertEqual(baseline.problems(self.pr, self.trusted), [])
+
 
 if __name__ == "__main__":
     unittest.main()
