@@ -15,6 +15,7 @@ import argparse
 import os
 import pathlib
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -814,12 +815,233 @@ def native_lib_problems(apk):
 
 
 
+PT_LOAD = 1
+PT_DYNAMIC = 2
+PT_PHDR = 6
+DT_NULL = 0
+DT_HASH = 4
+DT_STRTAB = 5
+DT_SYMTAB = 6
+DT_STRSZ = 10
+DT_SYMENT = 11
+DT_GNU_HASH = 0x6FFFFEF5
+SHT_DYNSYM = 11
+SHT_STRTAB = 3
+SYM_SIZE = 24  # sizeof(Elf64_Sym)
+
+
+class DynamicTableError(Exception):
+    """A dynamic symbol table that cannot be read the way the loader reads it."""
+
+
+def _require_in_file(data, off, size, what):
+    """Refuse a structure that is not wholly inside the file."""
+    if off + size > len(data):
+        raise DynamicTableError("%s %s truncated" % (what, "are" if what.endswith("buckets") or what.endswith("chains") else "is"))
+
+
+def _vaddr_to_offset(data, loads, vaddr, size, what):
+    """File offset of [vaddr, vaddr + size) through the PT_LOAD segments that hold all of it."""
+    found = set()
+    for p_offset, p_vaddr, p_filesz in loads:
+        if p_vaddr <= vaddr and vaddr + size <= p_vaddr + p_filesz:
+            found.add(p_offset + (vaddr - p_vaddr))
+    if not found:
+        raise DynamicTableError("%s is outside every PT_LOAD segment" % what)
+    if len(found) > 1:
+        raise DynamicTableError("%s maps to more than one file offset" % what)
+    off = found.pop()
+    _require_in_file(data, off, size, what)
+    return off
+
+
+def _gnu_hash_symbol_count(data, off):
+    """Number of dynamic symbols, from the DT_GNU_HASH buckets and chains."""
+    _require_in_file(data, off, 16, "the DT_GNU_HASH header")
+    nbuckets, symoffset, bloom_size, _bloom_shift = struct.unpack_from("<IIII", data, off)
+    if nbuckets == 0:
+        raise DynamicTableError("DT_GNU_HASH has no buckets")
+    buckets_off = off + 16 + bloom_size * 8
+    chains_off = buckets_off + nbuckets * 4
+    _require_in_file(data, off, chains_off - off, "the DT_GNU_HASH bloom filter and buckets")
+    count = symoffset
+    walked = 0
+    for i in range(nbuckets):
+        sym = struct.unpack_from("<I", data, buckets_off + i * 4)[0]
+        if sym == 0:
+            continue
+        if sym < symoffset:
+            raise DynamicTableError("DT_GNU_HASH bucket points before its first hashed symbol")
+        while True:
+            chain_off = chains_off + (sym - symoffset) * 4
+            _require_in_file(data, chain_off, 4, "the DT_GNU_HASH chains")
+            chain = struct.unpack_from("<I", data, chain_off)[0]
+            sym += 1
+            walked += 1
+            if chain & 1:
+                break
+            if walked > (len(data) - chains_off) // 4:
+                # Chains that share entries could otherwise walk the same entries again and again.
+                raise DynamicTableError("the DT_GNU_HASH chains do not end")
+        count = max(count, sym)
+    return count
+
+
+def _sysv_hash_symbol_count(data, loads, hash_vaddr):
+    """Number of dynamic symbols from DT_HASH, refusing any bucket or chain pointing past nchain."""
+    hash_off = _vaddr_to_offset(data, loads, hash_vaddr, 8, "DT_HASH")
+    nbucket, nchain = struct.unpack_from("<II", data, hash_off)
+    if nbucket == 0:
+        raise DynamicTableError("DT_HASH has no buckets")
+    table_size = 8 + 4 * (nbucket + nchain)
+    _require_in_file(data, hash_off, table_size, "the DT_HASH table")
+    if _vaddr_to_offset(data, loads, hash_vaddr, table_size, "DT_HASH") != hash_off:
+        raise DynamicTableError("the DT_HASH table is not mapped contiguously")
+    if nchain == 0:
+        return 0
+    buckets_off = hash_off + 8
+    chains_off = buckets_off + nbucket * 4
+    for i in range(nbucket):
+        idx = struct.unpack_from("<I", data, buckets_off + i * 4)[0]
+        if idx >= nchain:
+            raise DynamicTableError("DT_HASH bucket points outside nchain")
+    for i in range(nchain):
+        nxt = struct.unpack_from("<I", data, chains_off + i * 4)[0]
+        if nxt >= nchain:
+            raise DynamicTableError("DT_HASH chain points outside nchain")
+    return nchain
+
+
+def _check_pt_load_overlaps(load_ranges):
+    """Refuse PT_LOAD segments whose page-aligned virtual ranges overlap."""
+    for i in range(len(load_ranges)):
+        va1, ms1, al1 = load_ranges[i]
+        if ms1 == 0:
+            continue
+        for j in range(i + 1, len(load_ranges)):
+            va2, ms2, al2 = load_ranges[j]
+            if ms2 == 0:
+                continue
+            pg = 4096
+            if al1 >= 4096 and al2 >= 4096 and (al1 & (al1 - 1)) == 0 and (al2 & (al2 - 1)) == 0:
+                pg = min(al1, al2)
+            s1, e1 = va1 & ~(pg - 1), (va1 + ms1 + pg - 1) & ~(pg - 1)
+            s2, e2 = va2 & ~(pg - 1), (va2 + ms2 + pg - 1) & ~(pg - 1)
+            if max(s1, s2) < min(e1, e2):
+                raise DynamicTableError("PT_LOAD segments have overlapping mapped pages")
+
+
+def _dynamic_symbol_tables(data):
+    """Locate .dynsym and .dynstr the way the dynamic loader does, through PT_DYNAMIC.
+
+    Returns (symtab_offset, symbol_count, strtab_offset, strtab_size).
+    Raises DynamicTableError when the tables cannot be located reliably.
+    """
+    e_phoff = struct.unpack_from("<Q", data, 32)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+    if e_phnum and e_phentsize < 56:
+        raise DynamicTableError("program header entries are too small")
+    if e_phnum == 0xFFFF:
+        raise DynamicTableError("its program header count is stored in section header 0")
+    _require_in_file(data, e_phoff, e_phnum * e_phentsize, "its program header table")
+    loads = []
+    load_ranges = []
+    dynamics = []
+    phdr_segs = []
+    for i in range(e_phnum):
+        p_type, _flags, p_offset, p_vaddr, _paddr, p_filesz, p_memsz, p_align = struct.unpack_from(
+            "<IIQQQQQQ", data, e_phoff + i * e_phentsize)
+        if p_type == PT_LOAD:
+            _require_in_file(data, p_offset, p_filesz, "a PT_LOAD segment")
+            if p_filesz > p_memsz:
+                raise DynamicTableError("a PT_LOAD segment has p_filesz larger than p_memsz")
+            loads.append((p_offset, p_vaddr, p_filesz))
+            load_ranges.append((p_vaddr, p_memsz, p_align))
+        elif p_type == PT_DYNAMIC:
+            dynamics.append((p_offset, p_vaddr, p_filesz))
+        elif p_type == PT_PHDR:
+            phdr_segs.append((p_offset, p_vaddr, p_filesz, p_memsz))
+    _check_pt_load_overlaps(load_ranges)
+    if len(phdr_segs) > 1:
+        raise DynamicTableError("it has more than one PT_PHDR segment")
+    if phdr_segs:
+        phdr_off, phdr_vaddr, phdr_filesz, phdr_memsz = phdr_segs[0]
+        phdr_table_size = e_phnum * e_phentsize
+        if (phdr_off != e_phoff or phdr_filesz != phdr_table_size or phdr_memsz != phdr_table_size
+                or _vaddr_to_offset(data, loads, phdr_vaddr, phdr_filesz, "PT_PHDR") != e_phoff):
+            raise DynamicTableError("its PT_PHDR segment does not match its program header table")
+    if not dynamics:
+        raise DynamicTableError("it has no PT_DYNAMIC segment")
+    if len(dynamics) > 1:
+        raise DynamicTableError("it has more than one PT_DYNAMIC segment")
+    dyn_off, dyn_vaddr, dyn_size = dynamics[0]
+    if _vaddr_to_offset(data, loads, dyn_vaddr, dyn_size, "PT_DYNAMIC") != dyn_off:
+        raise DynamicTableError("its PT_DYNAMIC segment offset disagrees with its address")
+    tags = {}
+    terminated = False
+    for off in range(dyn_off, dyn_off + dyn_size - 15, 16):
+        d_tag, d_val = struct.unpack_from("<qQ", data, off)
+        if d_tag == DT_NULL:
+            terminated = True
+            break
+        if d_tag in (DT_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ, DT_SYMENT, DT_GNU_HASH):
+            if d_tag in tags and tags[d_tag] != d_val:
+                raise DynamicTableError("its PT_DYNAMIC segment repeats a tag with a different value")
+            tags[d_tag] = d_val
+    if not terminated:
+        raise DynamicTableError("its PT_DYNAMIC segment has no DT_NULL terminator")
+    if DT_SYMTAB not in tags or DT_STRTAB not in tags:
+        raise DynamicTableError("its PT_DYNAMIC segment has no DT_SYMTAB or no DT_STRTAB")
+    if DT_STRSZ not in tags:
+        raise DynamicTableError("its PT_DYNAMIC segment has no DT_STRSZ")
+    if tags.get(DT_SYMENT, SYM_SIZE) != SYM_SIZE:
+        raise DynamicTableError("its DT_SYMENT is not %d" % SYM_SIZE)
+    counts = []
+    if DT_HASH in tags:
+        counts.append(_sysv_hash_symbol_count(data, loads, tags[DT_HASH]))
+    if DT_GNU_HASH in tags:
+        gnu_off = _vaddr_to_offset(data, loads, tags[DT_GNU_HASH], 16, "DT_GNU_HASH")
+        counts.append(_gnu_hash_symbol_count(data, gnu_off))
+    if not counts:
+        raise DynamicTableError("its PT_DYNAMIC segment has neither DT_HASH nor DT_GNU_HASH")
+    if len(set(counts)) > 1:
+        raise DynamicTableError("DT_HASH and DT_GNU_HASH give different symbol counts")
+    count = counts[0]
+    if count == 0:
+        raise DynamicTableError("its dynamic symbol table has no entries")
+    if DT_GNU_HASH not in tags:
+        raise DynamicTableError("its PT_DYNAMIC segment has no DT_GNU_HASH")
+    sym_size = count * SYM_SIZE
+    str_size = tags[DT_STRSZ]
+    sym_off = _vaddr_to_offset(data, loads, tags[DT_SYMTAB], sym_size, "DT_SYMTAB")
+    str_off = _vaddr_to_offset(data, loads, tags[DT_STRTAB], str_size, "DT_STRTAB")
+    return sym_off, count, str_off, str_size
+
+
+def _section_table_mismatch(secs, dynsym, dynstr, tables):
+    """Why the section headers disagree with the tables PT_DYNAMIC names, or None."""
+    sym_off, count, str_off, str_size = tables
+    if sum(1 for s in secs if s[1] == SHT_DYNSYM) > 1:
+        return "it has more than one SHT_DYNSYM section"
+    if dynsym[1] != SHT_DYNSYM:
+        return "its .dynsym section is not SHT_DYNSYM"
+    if (dynsym[4], dynsym[5]) != (sym_off, count * SYM_SIZE):
+        return "its .dynsym section does not match DT_SYMTAB"
+    if dynstr[1] != SHT_STRTAB:
+        return "its .dynstr section is not SHT_STRTAB"
+    if (dynstr[4], dynstr[5]) != (str_off, str_size):
+        return "its .dynstr section does not match DT_STRTAB"
+    # Same offsets and sizes mean the same bytes, so both views list the same symbols.
+    return None
+
+
 def native_jni_export_problems(apk):
     """Fallback for native integrity: libshai_local.so may define only one Java_ export.
 
     This does not prove the library was built from the pinned C++.
+    The symbols are read from the tables PT_DYNAMIC names (DT_SYMTAB, DT_STRTAB), which is
+    what the dynamic loader uses, and the .dynsym/.dynstr section headers must agree with them.
     """
-    import struct
     problems = []
     with zipfile.ZipFile(apk) as z:
         names = [n for n in z.namelist() if n.endswith("/libshai_local.so")]
@@ -828,16 +1050,40 @@ def native_jni_export_problems(apk):
         if data[:4] != b"\x7fELF" or data[4] != 2:
             problems.append("%s is not a 64-bit ELF library" % name)
             continue
+        if data[5] != 1:
+            problems.append("%s is not a little-endian ELF library" % name)
+            continue
         e_shoff = struct.unpack_from("<Q", data, 40)[0]
         e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
         secs = []
+        huge_section_offset = False
         for i in range(e_shnum):
             off = e_shoff + i * e_shentsize
+            if off >= 2**63:
+                # struct.unpack_from would raise an uncaught OverflowError for this offset.
+                huge_section_offset = True
+                break
             secs.append(struct.unpack_from("<IIQQQQIIQQ", data, off))
+        if huge_section_offset:
+            problems.append("%s has a truncated section header table" % name)
+            continue
+        if e_shstrndx >= len(secs):
+            if not secs:
+                problems.append("%s has no dynamic symbol table" % name)
+            else:
+                problems.append("%s has an invalid section header string table index" % name)
+            continue
+        shstr_off, shstr_size = secs[e_shstrndx][4], secs[e_shstrndx][5]
+        if shstr_off + shstr_size > len(data):
+            problems.append("%s has a truncated section header string table" % name)
+            continue
         def sec_name(n):
-            base = secs[e_shstrndx][4]
-            end = data.index(b"\0", base + n)
-            return data[base + n:end]
+            if n >= shstr_size:
+                return None
+            end = data.find(b"\0", shstr_off + n, shstr_off + shstr_size)
+            if end < 0:
+                return None
+            return data[shstr_off + n:end]
         dynsym = dynstr = None
         for s in secs:
             nm = sec_name(s[0])
@@ -848,17 +1094,36 @@ def native_jni_export_problems(apk):
         if dynsym is None or dynstr is None:
             problems.append("%s has no dynamic symbol table" % name)
             continue
+        try:
+            tables = _dynamic_symbol_tables(data)
+        except DynamicTableError as exc:
+            problems.append("%s dynamic symbol tables cannot be read: %s" % (name, exc))
+            continue
+        mismatch = _section_table_mismatch(secs, dynsym, dynstr, tables)
+        if mismatch:
+            problems.append("%s has inconsistent dynamic symbol tables: %s" % (name, mismatch))
+            continue
+        sym_off, count, str_off, str_size = tables
         found = []
-        count = dynsym[5] // 24
+        bad_name = False
         for i in range(count):
-            off = dynsym[4] + i * 24
+            off = sym_off + i * SYM_SIZE
             st_name, st_info, st_other, st_shndx = struct.unpack_from("<IBBH", data, off)
             if st_shndx == 0:
                 continue
-            end = data.index(b"\0", dynstr[4] + st_name)
-            sym = data[dynstr[4] + st_name:end].decode("ascii", "replace")
+            if st_name >= str_size:
+                bad_name = True
+                break
+            end = data.find(b"\0", str_off + st_name, str_off + str_size)
+            if end < 0:
+                bad_name = True
+                break
+            sym = data[str_off + st_name:end].decode("ascii", "replace")
             if sym.startswith("Java_"):
                 found.append(sym)
+        if bad_name:
+            problems.append("%s dynamic symbol tables cannot be read: a symbol name is outside DT_STRTAB" % name)
+            continue
         if found != ["Java_org_tuuwanasavi_synthshai_LocalEngine_generate"]:
             problems.append("%s exports Java_ symbols %s, expected only LocalEngine.generate" % (name, found))
     return problems
