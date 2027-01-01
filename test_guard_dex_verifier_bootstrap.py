@@ -2,8 +2,10 @@
 
 Written by Lil Sibling (Grok Bot) for Mitch. These run on main, where PR #169's own verifier tests
 (test_voice_gate3_r8_pluto.py, r10, r12) cannot run because they need the voice workflow and app.
-They use only the standard library, fake dexdump/gradle scripts and temporary git repositories:
-no Android SDK, no Gradle, no network. They check that the verifier fails closed and that its
+They use only the standard library, fake dexdump/gradle scripts and temporary git repositories,
+and no network or Gradle. Most need no Android SDK, but the APK signature check in
+ArtifactTest.test_expected_artifact_passes needs build-tools/35.0.0/apksigner and a JDK on PATH.
+They check that the verifier fails closed and that its
 dex reader and comparisons keep their reviewed behaviour. They do not replace PR #169's tests.
 """
 import hashlib
