@@ -607,6 +607,618 @@ class JniExportPins(unittest.TestCase):
             self.run_main(apk)
 
 
+def _elf_sections(data):
+    """[(section header file offset, name, unpacked section header)] of a 64-bit ELF."""
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+    base = struct.unpack_from("<Q", data, e_shoff + e_shstrndx * e_shentsize + 24)[0]
+    out = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        s = struct.unpack_from("<IIQQQQIIQQ", data, off)
+        out.append((off, data[base + s[0]:data.index(b"\0", base + s[0])], s))
+    return out
+
+
+def _with_decoy_sections(carrier, donor):
+    """Copy of carrier whose .dynsym/.dynstr section headers point at donor's appended tables.
+
+    The dynamic loader ignores section headers and still reads carrier's own tables
+    through PT_DYNAMIC (DT_SYMTAB, DT_STRTAB).
+    """
+    data = bytearray(carrier)
+    headers = {name: off for off, name, s in _elf_sections(carrier)}
+    sources = {name: s for off, name, s in _elf_sections(donor)}
+    for name in (b".dynsym", b".dynstr"):
+        src = sources[name]
+        while len(data) % 8:
+            data.append(0)
+        new_off = len(data)
+        data += donor[src[4]:src[4] + src[5]]
+        struct.pack_into("<Q", data, headers[name] + 24, new_off)
+        struct.pack_into("<Q", data, headers[name] + 32, src[5])
+    return bytes(data)
+
+
+def _without_pt_dynamic(library):
+    """Copy of library whose PT_DYNAMIC program header is changed to PT_NULL."""
+    data = bytearray(library)
+    e_phoff = struct.unpack_from("<Q", data, 32)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+    changed = 0
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        if struct.unpack_from("<I", data, off)[0] == 2:
+            struct.pack_into("<I", data, off, 0)
+            changed += 1
+    assert changed == 1
+    return bytes(data)
+
+
+class DynamicSymbolTablePins(unittest.TestCase):
+    """The JNI export check must read the tables the dynamic loader reads (PT_DYNAMIC)."""
+
+    apk = JniExportPins.apk
+    run_main = JniExportPins.run_main
+    assert_problems = JniExportPins.assert_problems
+
+    def setUp(self):
+        JniExportPins.setUp(self)
+        self.libs = {k: zlib.decompress(base64.b64decode(v)) for k, v in ELF_FIXTURES.items()}
+
+    def apk_bytes(self, label, lib):
+        apk = self.tmp / (label + ".apk")
+        with zipfile.ZipFile(apk, "w") as z:
+            z.writestr("classes.dex", b"dex\n035\0")
+            z.writestr(NATIVE_ENTRY, lib)
+        return apk
+
+    def test_valid_library_with_consistent_tables_passes(self):
+        apk = self.apk_bytes("valid", self.libs["honest"])
+        self.assertEqual(calls.native_jni_export_problems(apk), [])
+        self.assertEqual(self.run_main(apk), (0, "GUARD-CALLS VERIFY OK\n"))
+
+    def test_decoy_dynsym_sections_hiding_extra_export_fail(self):
+        # The "extra" library exports LocalEngine_extra through DT_SYMTAB, but its section
+        # headers named .dynsym/.dynstr point at the honest library's clean tables.
+        crafted = _with_decoy_sections(self.libs["extra"], self.libs["honest"])
+        apk = self.apk_bytes("decoy", crafted)
+        self.assert_problems(apk, [
+            "%s has inconsistent dynamic symbol tables: its .dynsym section does not match DT_SYMTAB" % NATIVE_ENTRY,
+        ])
+
+    def test_decoy_dynsym_sections_on_clean_library_fail(self):
+        # The reverse: clean dynamic tables, section headers pointing at the "extra" tables.
+        crafted = _with_decoy_sections(self.libs["honest"], self.libs["extra"])
+        apk = self.apk_bytes("reverse_decoy", crafted)
+        self.assert_problems(apk, [
+            "%s has inconsistent dynamic symbol tables: its .dynsym section does not match DT_SYMTAB" % NATIVE_ENTRY,
+        ])
+
+    def test_library_without_pt_dynamic_fails(self):
+        apk = self.apk_bytes("no_pt_dynamic", _without_pt_dynamic(self.libs["honest"]))
+        self.assert_problems(apk, [
+            "%s dynamic symbol tables cannot be read: it has no PT_DYNAMIC segment" % NATIVE_ENTRY,
+        ])
+
+    def test_library_without_dt_symtab_fails(self):
+        data = bytearray(self.libs["honest"])
+        e_phoff = struct.unpack_from("<Q", data, 32)[0]
+        e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+        changed = 0
+        for i in range(e_phnum):
+            if struct.unpack_from("<I", data, e_phoff + i * e_phentsize)[0] != 2:
+                continue
+            dyn_off = struct.unpack_from("<Q", data, e_phoff + i * e_phentsize + 8)[0]
+            dyn_size = struct.unpack_from("<Q", data, e_phoff + i * e_phentsize + 32)[0]
+            for off in range(dyn_off, dyn_off + dyn_size, 16):
+                if struct.unpack_from("<q", data, off)[0] == 6:
+                    struct.pack_into("<q", data, off, 0x15)  # DT_DEBUG, ignored by the loader
+                    changed += 1
+        self.assertEqual(changed, 1)
+        apk = self.apk_bytes("no_dt_symtab", bytes(data))
+        self.assert_problems(apk, [
+            "%s dynamic symbol tables cannot be read: its PT_DYNAMIC segment has no DT_SYMTAB or no DT_STRTAB"
+            % NATIVE_ENTRY,
+        ])
+
+    def dyn_tags(self, data):
+        """{tag: (file offset of the entry, value)} of the PT_DYNAMIC segment."""
+        e_phoff = struct.unpack_from("<Q", data, 32)[0]
+        e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+        for i in range(e_phnum):
+            off = e_phoff + i * e_phentsize
+            if struct.unpack_from("<I", data, off)[0] == 2:
+                dyn_off = struct.unpack_from("<Q", data, off + 8)[0]
+                dyn_size = struct.unpack_from("<Q", data, off + 32)[0]
+                tags = {}
+                for entry in range(dyn_off, dyn_off + dyn_size, 16):
+                    tag, value = struct.unpack_from("<qQ", data, entry)
+                    if tag == 0:
+                        break
+                    tags[tag] = (entry, value)
+                return tags
+        raise AssertionError("fixture has no PT_DYNAMIC segment")
+
+    def assert_unreadable(self, label, lib, reason):
+        apk = self.apk_bytes(label, lib)
+        self.assert_problems(apk, ["%s dynamic symbol tables cannot be read: %s" % (NATIVE_ENTRY, reason)])
+
+    def test_truncated_program_header_table_fails(self):
+        # Gemini point 2: the program header table must lie inside the file.
+        data = bytearray(self.libs["honest"])
+        struct.pack_into("<Q", data, 32, len(data) - 100)  # e_phoff, table runs past EOF
+        self.assert_unreadable("short_phdrs", bytes(data), "its program header table is truncated")
+        data = bytearray(self.libs["honest"])
+        struct.pack_into("<H", data, 56, 60000)  # e_phnum, table runs past EOF
+        self.assert_unreadable("many_phdrs", bytes(data), "its program header table is truncated")
+
+    def test_truncated_gnu_hash_table_fails(self):
+        # Gemini point 2: the DT_GNU_HASH bloom filter, buckets and chains must lie inside the file.
+        honest = self.libs["honest"]
+        gnu_off = self.dyn_tags(honest)[0x6FFFFEF5][1]
+        self.assertEqual(gnu_off, 0x248)
+        data = bytearray(honest)
+        struct.pack_into("<I", data, gnu_off + 8, 0x10000000)  # bloom_size
+        self.assert_unreadable("gnu_bloom", bytes(data), "the DT_GNU_HASH bloom filter and buckets are truncated")
+        nbuckets, symoffset, bloom_size = struct.unpack_from("<III", honest, gnu_off)
+        chains_off = gnu_off + 16 + bloom_size * 8 + nbuckets * 4
+        # Point the only bucket at a symbol whose chain word lies past the end of the file.
+        data = bytearray(honest)
+        struct.pack_into("<I", data, gnu_off + 16 + bloom_size * 8, symoffset + len(honest) // 4)
+        self.assert_unreadable("gnu_chains", bytes(data), "the DT_GNU_HASH chains are truncated")
+
+    def test_truncated_sysv_hash_table_fails(self):
+        # Gemini points 2 and 3: a DT_HASH table (header, buckets and chains) must lie inside the file.
+        data = bytearray(self.with_sysv_hash(self.libs["honest"], 3))
+        self.assertEqual(calls.native_jni_export_problems(self.apk_bytes("sysv_ok", bytes(data))), [])
+        struct.pack_into("<II", data, 0x2B4, 1, 0x40000000)  # nchain far beyond the file
+        self.assert_unreadable("sysv_nchain", bytes(data), "the DT_HASH table is truncated")
+
+    def test_sysv_hash_with_zero_symbols_fails(self):
+        # Gemini point 3: a DT_HASH nchain of 0 is refused, like a DT_GNU_HASH that counts no symbols.
+        data = bytearray(self.libs["honest"])
+        entry, gnu_off = self.dyn_tags(data)[0x6FFFFEF5]
+        struct.pack_into("<q", data, entry, 4)
+        struct.pack_into("<II", data, gnu_off, 1, 0)
+        self.assert_unreadable("sysv_zero", bytes(data), "its dynamic symbol table has no entries")
+
+    def test_gnu_hash_with_zero_symbols_fails(self):
+        # A DT_GNU_HASH with symoffset 0 and empty buckets counts no symbols, not even the null symbol.
+        data = bytearray(self.libs["honest"])
+        gnu_off = self.dyn_tags(data)[0x6FFFFEF5][1]
+        nbuckets = struct.unpack_from("<I", data, gnu_off)[0]
+        bloom_size = struct.unpack_from("<I", data, gnu_off + 8)[0]
+        struct.pack_into("<I", data, gnu_off + 4, 0)  # symoffset
+        for i in range(nbuckets):
+            struct.pack_into("<I", data, gnu_off + 16 + bloom_size * 8 + i * 4, 0)
+        self.assert_unreadable("gnu_zero", bytes(data), "its dynamic symbol table has no entries")
+
+    def test_big_endian_library_fails(self):
+        # The checker reads little-endian fields only, so a big-endian ELF64 library is refused.
+        data = bytearray(self.libs["extra"])
+        data[5] = 2  # EI_DATA = ELFDATA2MSB
+        apk = self.apk_bytes("big_endian", bytes(data))
+        self.assert_problems(apk, ["%s is not a little-endian ELF library" % NATIVE_ENTRY])
+
+    def test_invalid_section_name_table_index_fails(self):
+        # An e_shstrndx outside the section headers is refused with a problem entry, not an IndexError.
+        data = bytearray(self.libs["honest"])
+        struct.pack_into("<H", data, 62, 999)
+        apk = self.apk_bytes("shstrndx", bytes(data))
+        self.assert_problems(apk, ["%s has an invalid section header string table index" % NATIVE_ENTRY])
+
+    def dyn_entry(self, data, tag):
+        """File offset of the PT_DYNAMIC entry with this tag."""
+        return self.dyn_tags(data)[tag][0]
+
+    def program_headers(self, data):
+        """[(file offset, p_type)] of the program headers."""
+        e_phoff = struct.unpack_from("<Q", data, 32)[0]
+        e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+        return [(e_phoff + i * e_phentsize, struct.unpack_from("<I", data, e_phoff + i * e_phentsize)[0])
+                for i in range(e_phnum)]
+
+    def section_header(self, data, name):
+        """File offset of the section header with this name."""
+        for off, sec_name, s in _elf_sections(data):
+            if sec_name == name:
+                return off
+        raise AssertionError("fixture has no %s section" % name.decode())
+
+    def with_sysv_hash(self, data, nchain):
+        """Copy of data whose spare DT_FLAGS entry becomes DT_HASH, with a DT_HASH table of nchain symbols."""
+        data = bytearray(data)
+        struct.pack_into("<qQ", data, self.dyn_entry(data, 30), 4, 0x2B4)  # DT_HASH at .eh_frame_hdr
+        struct.pack_into("<II", data, 0x2B4, 1, nchain)  # nbucket, nchain
+        struct.pack_into("<" + "I" * (1 + nchain), data, 0x2B4 + 8, *([0] * (1 + nchain)))
+        return bytes(data)
+
+    def test_disagreeing_hash_symbol_counts_fail(self):
+        # D04: DT_HASH and DT_GNU_HASH must give the same symbol count.
+        honest = self.libs["honest"]
+        agree = self.with_sysv_hash(honest, 3)
+        self.assertEqual(calls.native_jni_export_problems(self.apk_bytes("hashes_agree", agree)), [])
+        self.assert_unreadable("hashes_disagree", self.with_sysv_hash(honest, 2),
+                               "DT_HASH and DT_GNU_HASH give different symbol counts")
+
+    def test_symbol_name_outside_dt_strtab_fails(self):
+        # D05: a defined symbol whose name starts at or past DT_STRSZ is refused.
+        for st_name in (0x47, 0x1000):
+            with self.subTest(st_name=st_name):
+                data = bytearray(self.libs["honest"])
+                struct.pack_into("<I", data, 0x200 + 24, st_name)  # st_name of dynamic symbol 1
+                self.assert_unreadable("name_outside_%x" % st_name, bytes(data),
+                                       "a symbol name is outside DT_STRTAB")
+
+    def test_dynamic_segment_without_dt_null_fails(self):
+        # D06: PT_DYNAMIC must end with DT_NULL.
+        data = bytearray(self.libs["honest"])
+        po, sz = None, None
+        for off, p_type in self.program_headers(data):
+            if p_type == 2:
+                po = struct.unpack_from("<Q", data, off + 8)[0]
+                sz = struct.unpack_from("<Q", data, off + 32)[0]
+        changed = 0
+        for off in range(po, po + sz, 16):
+            if struct.unpack_from("<q", data, off)[0] == 0:
+                struct.pack_into("<q", data, off, 30)
+                changed += 1
+        self.assertEqual(changed, 1)
+        self.assert_unreadable("no_dt_null", bytes(data), "its PT_DYNAMIC segment has no DT_NULL terminator")
+
+    def test_two_pt_dynamic_segments_fail(self):
+        # D07: more than one PT_DYNAMIC segment is refused.
+        data = bytearray(self.libs["honest"])
+        changed = 0
+        for off, p_type in self.program_headers(data):
+            if p_type == 0x6474E552:  # PT_GNU_RELRO
+                struct.pack_into("<I", data, off, 2)
+                changed += 1
+        self.assertEqual(changed, 1)
+        self.assert_unreadable("two_pt_dynamic", bytes(data), "it has more than one PT_DYNAMIC segment")
+
+    def test_pt_dynamic_offset_disagreeing_with_address_fails(self):
+        # D08: the PT_DYNAMIC file offset must match its address mapped through PT_LOAD.
+        data = bytearray(self.libs["honest"])
+        changed = 0
+        for off, p_type in self.program_headers(data):
+            if p_type == 2:
+                struct.pack_into("<Q", data, off + 8, 0x330)
+                changed += 1
+        self.assertEqual(changed, 1)
+        self.assert_unreadable("dynamic_offset", bytes(data),
+                               "its PT_DYNAMIC segment offset disagrees with its address")
+
+    def test_dt_syment_other_than_24_fails(self):
+        # D09: 64-bit dynamic symbol entries are 24 bytes.
+        data = bytearray(self.libs["honest"])
+        struct.pack_into("<Q", data, self.dyn_entry(data, 11) + 8, 16)
+        self.assert_unreadable("syment_16", bytes(data), "its DT_SYMENT is not 24")
+
+    def test_dynsym_section_of_wrong_type_fails(self):
+        # D10: the section named .dynsym must be SHT_DYNSYM.
+        data = bytearray(self.libs["honest"])
+        struct.pack_into("<I", data, self.section_header(data, b".dynsym") + 4, 1)  # SHT_PROGBITS
+        apk = self.apk_bytes("dynsym_progbits", bytes(data))
+        self.assert_problems(apk, [
+            "%s has inconsistent dynamic symbol tables: its .dynsym section is not SHT_DYNSYM" % NATIVE_ENTRY,
+        ])
+
+    def test_dynstr_section_of_wrong_type_fails(self):
+        # The section named .dynstr must be SHT_STRTAB.
+        data = bytearray(self.libs["honest"])
+        struct.pack_into("<I", data, self.section_header(data, b".dynstr") + 4, 1)  # SHT_PROGBITS
+        apk = self.apk_bytes("dynstr_progbits", bytes(data))
+        self.assert_problems(apk, [
+            "%s has inconsistent dynamic symbol tables: its .dynstr section is not SHT_STRTAB" % NATIVE_ENTRY,
+        ])
+
+    def test_second_sht_dynsym_section_fails(self):
+        # D11: more than one SHT_DYNSYM section is refused.
+        data = bytearray(self.libs["honest"])
+        struct.pack_into("<I", data, self.section_header(data, b".gnu.hash") + 4, 11)  # SHT_DYNSYM
+        apk = self.apk_bytes("two_sht_dynsym", bytes(data))
+        self.assert_problems(apk, [
+            "%s has inconsistent dynamic symbol tables: it has more than one SHT_DYNSYM section" % NATIVE_ENTRY,
+        ])
+
+    def test_library_without_dt_strsz_fails(self):
+        # D14: DT_STRSZ is required to bound symbol names.
+        data = bytearray(self.libs["honest"])
+        struct.pack_into("<q", data, self.dyn_entry(data, 10), 30)
+        self.assert_unreadable("no_dt_strsz", bytes(data), "its PT_DYNAMIC segment has no DT_STRSZ")
+
+    def test_library_without_hash_table_fails(self):
+        # D15: without DT_HASH or DT_GNU_HASH the symbol count is unknown, so the library is refused.
+        data = bytearray(self.libs["honest"])
+        struct.pack_into("<q", data, self.dyn_entry(data, 0x6FFFFEF5), 30)
+        self.assert_unreadable("no_hash", bytes(data), "its PT_DYNAMIC segment has neither DT_HASH nor DT_GNU_HASH")
+
+    def test_huge_program_header_offset_fails(self):
+        # An e_phoff of 2**63 or more is refused with a problem entry, not an OverflowError.
+        for e_phoff in (2**63, 2**64 - 1):
+            with self.subTest(e_phoff=e_phoff):
+                data = bytearray(self.libs["honest"])
+                struct.pack_into("<Q", data, 32, e_phoff)
+                self.assert_unreadable("phoff_%x" % e_phoff, bytes(data), "its program header table is truncated")
+
+    def test_pt_load_segment_past_end_of_file_fails(self):
+        # M11: a PT_LOAD whose file range runs past the end of the file is refused.
+        honest = self.libs["honest"]
+        loads = [off for off, p_type in self.program_headers(honest) if p_type == 1]
+        self.assertEqual(len(loads), 3)
+        for off in loads:
+            with self.subTest(program_header=off):
+                data = bytearray(honest)
+                filesz = struct.unpack_from("<Q", data, off + 32)[0]
+                struct.pack_into("<Q", data, off + 32, filesz + 0x100000)  # p_filesz past EOF
+                self.assert_unreadable("pt_load_past_eof_%x" % off, bytes(data), "a PT_LOAD segment is truncated")
+
+    def test_address_mapped_to_two_file_offsets_fails(self):
+        # M12: a second PT_LOAD that maps the same addresses to different file offsets is refused.
+        honest = self.libs["honest"]
+        spare = [off for off, p_type in self.program_headers(honest) if p_type == 0x6474E551]  # PT_GNU_STACK
+        first_load = [off for off, p_type in self.program_headers(honest) if p_type == 1][0]
+        self.assertEqual(len(spare), 1)
+        data = bytearray(honest)
+        data[spare[0]:spare[0] + 56] = honest[first_load:first_load + 56]
+        p_offset = struct.unpack_from("<Q", data, spare[0] + 8)[0]
+        struct.pack_into("<Q", data, spare[0] + 8, p_offset + 8)
+        self.assert_unreadable("ambiguous_map", bytes(data), "PT_LOAD segments have overlapping mapped pages")
+
+    def test_gnu_hash_header_not_wholly_in_pt_load_fails(self):
+        # M25: the whole 16-byte DT_GNU_HASH header must lie inside one PT_LOAD segment.
+        honest = self.libs["honest"]
+        first_load = [off for off, p_type in self.program_headers(honest) if p_type == 1][0]
+        for inside in (4, 8, 12):
+            with self.subTest(header_bytes_inside=inside):
+                data = bytearray(honest)
+                struct.pack_into("<Q", data, first_load + 32, 0x248 + inside)  # p_filesz ends inside the header
+                self.assert_unreadable("gnu_header_cut_%d" % inside, bytes(data),
+                                       "DT_GNU_HASH is outside every PT_LOAD segment")
+
+    def test_repeated_dynamic_tag_with_different_value_fails(self):
+        # M04: a PT_DYNAMIC tag repeated with a different value is refused.
+        data = bytearray(self.libs["honest"])
+        struct.pack_into("<qQ", data, self.dyn_entry(data, 30), 0x6FFFFEF5, 0x200)  # second DT_GNU_HASH
+        self.assert_unreadable("dup_tag", bytes(data),
+                               "its PT_DYNAMIC segment repeats a tag with a different value")
+
+    def test_dynstr_section_offset_or_size_mismatch_fails(self):
+        # M21: the section named .dynstr must have DT_STRTAB's file offset and DT_STRSZ's size.
+        honest = self.libs["honest"]
+        for label, field, delta in (("offset", 24, 1), ("size", 32, -1)):
+            with self.subTest(field=label):
+                data = bytearray(honest)
+                off = self.section_header(data, b".dynstr") + field
+                struct.pack_into("<Q", data, off, struct.unpack_from("<Q", data, off)[0] + delta)
+                apk = self.apk_bytes("dynstr_" + label, bytes(data))
+                self.assert_problems(apk, [
+                    "%s has inconsistent dynamic symbol tables: its .dynstr section does not match DT_STRTAB"
+                    % NATIVE_ENTRY,
+                ])
+
+    def test_unterminated_symbol_name_fails(self):
+        # M23: a symbol name with no NUL before the end of DT_STRTAB is refused.
+        data = bytearray(self.libs["honest"])
+        self.assertEqual(data[0x26C + 0x47 - 1], 0)
+        data[0x26C + 0x47 - 1] = ord("x")
+        self.assert_unreadable("unterminated_name", bytes(data), "a symbol name is outside DT_STRTAB")
+
+    def test_small_program_header_entries_fail(self):
+        # M13: program header entries smaller than 56 bytes are refused.
+        data = bytearray(self.libs["honest"])
+        struct.pack_into("<H", data, 54, 0)  # e_phentsize
+        self.assert_unreadable("phentsize_0", bytes(data), "program header entries are too small")
+
+    def test_gnu_hash_without_buckets_fails(self):
+        # M14: a DT_GNU_HASH with no buckets is refused.
+        data = bytearray(self.libs["honest"])
+        struct.pack_into("<I", data, 0x248, 0)  # nbuckets
+        self.assert_unreadable("gnu_nbuckets_0", bytes(data), "DT_GNU_HASH has no buckets")
+
+    def test_gnu_hash_bucket_before_first_hashed_symbol_fails(self):
+        # M15: a DT_GNU_HASH bucket that points before symoffset is refused.
+        data = bytearray(self.libs["honest"])
+        struct.pack_into("<I", data, 0x24C, 0x10000)  # symoffset
+        self.assert_unreadable("gnu_bucket_before", bytes(data),
+                               "DT_GNU_HASH bucket points before its first hashed symbol")
+
+
+    def test_pn_xnum_program_header_count_fails(self):
+        # N02: e_phnum 0xFFFF is refused even when all program headers fit in the file.
+        data = bytearray(self.libs["honest"])
+        struct.pack_into("<H", data, 56, 0xFFFF)  # e_phnum = PN_XNUM
+        data += bytes(0xFFFF * 56)
+        e_phoff = struct.unpack_from("<Q", data, 32)[0]
+        self.assertLessEqual(e_phoff + 0xFFFF * 56, len(data))
+        self.assert_unreadable("pn_xnum", bytes(data), "its program header count is stored in section header 0")
+
+    def test_truncated_section_name_table_fails(self):
+        # N04: the section header string table must lie wholly inside the file.
+        data = bytearray(self.libs["honest"])
+        e_shoff = struct.unpack_from("<Q", data, 40)[0]
+        e_shentsize, _e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+        header = e_shoff + e_shstrndx * e_shentsize
+        sh_offset = struct.unpack_from("<Q", data, header + 24)[0]
+        struct.pack_into("<Q", data, header + 32, (len(data) - sh_offset) + 1)  # sh_size, one byte past EOF
+        apk = self.apk_bytes("shstrtab_past_eof", bytes(data))
+        self.assert_problems(apk, ["%s has a truncated section header string table" % NATIVE_ENTRY])
+
+    def test_gnu_hash_header_outside_file_fails(self):
+        # N06: the GNU hash reader itself refuses a header that is not wholly inside the file.
+        # Through an APK, mapping the 16-byte header through PT_LOAD refuses it first.
+        honest = self.libs["honest"]
+        for missing in (1, 12, 15):
+            with self.subTest(missing=missing):
+                data = honest[:0x248 + 16 - missing]
+                with self.assertRaises(calls.DynamicTableError) as cm:
+                    calls._gnu_hash_symbol_count(data, 0x248)
+                self.assertEqual(str(cm.exception), "the DT_GNU_HASH header is truncated")
+
+    def test_gnu_hash_shared_chains_over_limit_fails(self):
+        # N09: many buckets that share one chain may not read more chain words than the file can hold.
+        data = bytearray(self.libs["honest"])
+        gnu_off = len(data)
+        nbuckets = 8
+        # Eight buckets start at symbol 1; the chain is one unterminated word followed by an end word.
+        data += struct.pack("<IIII", nbuckets, 1, 0, 0) + struct.pack("<I", 1) * nbuckets
+        data += struct.pack("<II", 0, 1)
+        entry = self.dyn_entry(self.libs["honest"], 0x6FFFFEF5)
+        struct.pack_into("<qQ", data, entry, 0x6FFFFEF5, gnu_off)
+        first_load = [off for off, p_type in self.program_headers(data) if p_type == 1][0]
+        self.assertEqual(struct.unpack_from("<QQ", data, first_load + 8), (0, 0))  # p_offset, p_vaddr
+        struct.pack_into("<QQ", data, first_load + 32, len(data), len(data))  # p_filesz, p_memsz
+        # Control: with one bucket the same chain gives three symbols, and the library passes.
+        control = bytearray(data)
+        for i in range(1, nbuckets):
+            struct.pack_into("<I", control, gnu_off + 16 + i * 4, 0)
+        self.assertEqual(calls.native_jni_export_problems(self.apk_bytes("gnu_shared_one", bytes(control))), [])
+        self.assert_unreadable("gnu_shared_many", bytes(data), "the DT_GNU_HASH chains do not end")
+
+    def test_huge_section_header_offset_fails(self):
+        # An e_shoff of 2**63 or more is refused with a problem entry, not an OverflowError.
+        for e_shoff in (2**63, 2**64 - 1):
+            with self.subTest(e_shoff=e_shoff):
+                data = bytearray(self.libs["honest"])
+                struct.pack_into("<Q", data, 40, e_shoff)
+                apk = self.apk_bytes("shoff_%x" % e_shoff, bytes(data))
+                self.assert_problems(apk, ["%s has a truncated section header table" % NATIVE_ENTRY])
+
+
+    def test_sysv_hash_bucket_or_chain_past_nchain_fails(self):
+        # Claude finding: DT_HASH buckets and chains must not index at or past nchain.
+        honest = self.libs["honest"]
+        with self.subTest(case="bucket_past_nchain"):
+            data = bytearray(self.with_sysv_hash(honest, 3))
+            struct.pack_into("<I", data, 0x2B4 + 8, 3)  # buckets[0] == nchain
+            self.assert_unreadable("sysv_bucket_oob", bytes(data), "DT_HASH bucket points outside nchain")
+        with self.subTest(case="chain_past_nchain"):
+            data = bytearray(self.with_sysv_hash(honest, 3))
+            struct.pack_into("<IIII", data, 0x2B4 + 8, 1, 0, 3, 0)  # buckets[0]=1, chains[1]==nchain
+            self.assert_unreadable("sysv_chain_oob", bytes(data), "DT_HASH chain points outside nchain")
+        with self.subTest(case="dt_hash_only_hidden_export"):
+            # Lower nchain from 3 to 2, shrink .dynsym to match, and point chains[1] at hidden symbol 2.
+            data = bytearray(self.libs["extra"])
+            entry, gnu_off = self.dyn_tags(data)[0x6FFFFEF5]
+            struct.pack_into("<q", data, entry, 4)  # DT_GNU_HASH -> DT_HASH
+            struct.pack_into("<IIIIII", data, gnu_off, 1, 2, 1, 0, 2, 0)
+            struct.pack_into("<Q", data, self.section_header(data, b".dynsym") + 32, 2 * 24)
+            self.assert_unreadable("sysv_hidden_extra", bytes(data), "DT_HASH chain points outside nchain")
+
+    def test_sysv_hash_without_buckets_fails(self):
+        # A DT_HASH table with nbucket == 0 is refused.
+        data = bytearray(self.with_sysv_hash(self.libs["honest"], 3))
+        struct.pack_into("<I", data, 0x2B4, 0)  # nbucket = 0
+        self.assert_unreadable("sysv_nbucket_0", bytes(data), "DT_HASH has no buckets")
+
+    def test_sysv_hash_only_library_fails(self):
+        # All pinned builds use DT_GNU_HASH; a DT_HASH-only library is refused even with valid chains.
+        data = bytearray(self.libs["honest"])
+        entry, gnu_off = self.dyn_tags(data)[0x6FFFFEF5]
+        struct.pack_into("<q", data, entry, 4)  # DT_GNU_HASH -> DT_HASH
+        struct.pack_into("<IIIIII", data, gnu_off, 1, 3, 1, 0, 2, 0)
+        self.assert_unreadable("sysv_only", bytes(data), "its PT_DYNAMIC segment has no DT_GNU_HASH")
+
+    def test_overlapping_pt_load_page_overlay_fails(self):
+        # Claude variant (a): a second PT_LOAD in the same mapped page as the tables is refused,
+        # even when its exact [p_vaddr, p_vaddr + p_memsz) does not intersect the first PT_LOAD.
+        honest = self.libs["honest"]
+        spare = [off for off, p_type in self.program_headers(honest) if p_type == 0x6474E551]  # PT_GNU_STACK
+        self.assertEqual(len(spare), 1)
+        data = bytearray(honest)
+        # First PT_LOAD covers [0x0, 0x314); place a second PT_LOAD at [0x400, 0x500) in page 0x0.
+        struct.pack_into("<IIQQQQQQ", data, spare[0], 1, 4, 0x400, 0x400, 0x400, 0x100, 0x100, 0x1000)
+        self.assert_unreadable("pt_load_page_overlay", bytes(data),
+                               "PT_LOAD segments have overlapping mapped pages")
+
+    def test_pt_load_filesz_larger_than_memsz_fails(self):
+        # A PT_LOAD segment with p_filesz > p_memsz is refused.
+        honest = self.libs["honest"]
+        first_load = [off for off, p_type in self.program_headers(honest) if p_type == 1][0]
+        data = bytearray(honest)
+        memsz = struct.unpack_from("<Q", data, first_load + 40)[0]
+        struct.pack_into("<Q", data, first_load + 40, memsz - 1)
+        self.assert_unreadable("pt_load_filesz_gt_memsz", bytes(data),
+                               "a PT_LOAD segment has p_filesz larger than p_memsz")
+
+    def test_pt_phdr_mismatch_or_duplicate_fails(self):
+        # Claude variant (b): if PT_PHDR is present, there may be only one and it must match e_phoff/size.
+        honest = self.libs["honest"]
+        phdr_offs = [off for off, p_type in self.program_headers(honest) if p_type == 6]
+        self.assertEqual(len(phdr_offs), 1)
+        phdr = phdr_offs[0]
+        with self.subTest(case="wrong_offset"):
+            data = bytearray(honest)
+            struct.pack_into("<QQ", data, phdr + 8, 0x48, 0x48)  # p_offset, p_vaddr shifted from 0x40
+            self.assert_unreadable("pt_phdr_offset", bytes(data),
+                                   "its PT_PHDR segment does not match its program header table")
+        with self.subTest(case="wrong_vaddr"):
+            data = bytearray(honest)
+            struct.pack_into("<Q", data, phdr + 16, 0x48)  # p_vaddr shifted while p_offset stays 0x40
+            self.assert_unreadable("pt_phdr_vaddr", bytes(data),
+                                   "its PT_PHDR segment does not match its program header table")
+        with self.subTest(case="wrong_size"):
+            data = bytearray(honest)
+            sz = struct.unpack_from("<Q", data, phdr + 32)[0]
+            struct.pack_into("<QQ", data, phdr + 32, sz - 56, sz - 56)  # p_filesz, p_memsz
+            self.assert_unreadable("pt_phdr_size", bytes(data),
+                                   "its PT_PHDR segment does not match its program header table")
+        with self.subTest(case="duplicate_pt_phdr"):
+            spare = [off for off, p_type in self.program_headers(honest) if p_type == 0x6474E551]
+            self.assertEqual(len(spare), 1)
+            data = bytearray(honest)
+            data[spare[0]:spare[0] + 56] = honest[phdr:phdr + 56]
+            self.assert_unreadable("pt_phdr_dup", bytes(data), "it has more than one PT_PHDR segment")
+
+    def test_pt_load_overlap_only_through_memsz_fails(self):
+        # X04: the overlap check uses p_memsz. This PT_LOAD has no file bytes but its memory
+        # range overlaps the page that holds the dynamic tables.
+        data = bytearray(self.libs["honest"])
+        spare = [off for off, p_type in self.program_headers(data) if p_type == 0x6474E551]  # PT_GNU_STACK
+        self.assertEqual(len(spare), 1)
+        struct.pack_into("<IIQQQQQQ", data, spare[0], 1, 0, 0, 0x200, 0x200, 0, 0x48, 0x1000)
+        self.assert_unreadable("pt_load_memsz_overlap", bytes(data),
+                               "PT_LOAD segments have overlapping mapped pages")
+
+    def test_sysv_hash_table_not_wholly_in_pt_load_fails(self):
+        # X01: the whole DT_HASH table, not only its header, must lie inside one PT_LOAD segment.
+        data = bytearray(self.with_sysv_hash(self.libs["honest"], 3))
+        self.assertEqual(calls.native_jni_export_problems(self.apk_bytes("sysv_mapped", bytes(data))), [])
+        # Append a copy of the valid table and map it on a separate page.
+        table = bytes(data[0x2B4:0x2B4 + 8 + 4 * (1 + 3)])
+        new_off = len(data)
+        data.extend(table)
+        new_vaddr = 0x10000 + new_off % 0x1000
+        entry = self.dyn_entry(data, 4)
+        struct.pack_into("<qQ", data, entry, 4, new_vaddr)
+        spare = [off for off, p_type in self.program_headers(data) if p_type == 0x6474E551]  # PT_GNU_STACK
+        self.assertEqual(len(spare), 1)
+        struct.pack_into("<IIQQQQQQ", data, spare[0], 1, 4, new_off, new_vaddr, new_vaddr,
+                         len(table), len(table), 0x1000)
+        self.assertEqual(calls.native_jni_export_problems(self.apk_bytes("sysv_new_page", bytes(data))), [])
+        struct.pack_into("<QQ", data, spare[0] + 32, 8, 8)  # p_filesz, p_memsz hold only the header
+        self.assertLessEqual(new_off + len(table), len(data))
+        self.assert_unreadable("sysv_only_header_mapped", bytes(data),
+                               "DT_HASH is outside every PT_LOAD segment")
+
+    def test_pt_phdr_memsz_only_mismatch_fails(self):
+        # PT_PHDR p_memsz must match the program header table even when p_filesz matches.
+        honest = self.libs["honest"]
+        phdr_offs = [off for off, p_type in self.program_headers(honest) if p_type == 6]
+        self.assertEqual(len(phdr_offs), 1)
+        phdr = phdr_offs[0]
+        for delta in (-56, 56):
+            with self.subTest(delta=delta):
+                data = bytearray(honest)
+                filesz, memsz = struct.unpack_from("<QQ", data, phdr + 32)
+                struct.pack_into("<Q", data, phdr + 40, memsz + delta)  # p_memsz only
+                self.assertEqual(struct.unpack_from("<Q", data, phdr + 32)[0], filesz)
+                self.assert_unreadable("pt_phdr_memsz_%s" % ("less" if delta < 0 else "more"), bytes(data),
+                                       "its PT_PHDR segment does not match its program header table")
+
+
 class BaselineDirtyTreePins(unittest.TestCase):
     def git(self, repo, *args):
         return subprocess.run(
